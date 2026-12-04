@@ -5,6 +5,7 @@
     python train_ppo_cartpole.py                         # 預設：Viser 網頁即時畫面 (http://localhost:8080)
     python train_ppo_cartpole.py physics=isaacsim_physx  # 物理引擎改用 Isaac Sim PhysX（預設是 Newton MJWarp）
     python train_ppo_cartpole.py --viz none              # 不開視覺化，純訓練（最快）
+    python train_ppo_cartpole.py --gpus 2                # 指定 GPU（nvidia-smi 的編號）；預設自動挑最閒的
 
 從自己電腦看畫面：ssh -L 8080:localhost:8080 <user>@<server>，再開 http://localhost:8080
 """
@@ -13,18 +14,21 @@ import argparse
 
 from isaaclab.app import add_launcher_args, launch_simulation
 
-from gpu_select import apply_auto_device
+from gpu_select import add_gpu_args, apply_gpu_selection, pin_renderer_to_device
 
 parser = argparse.ArgumentParser(description="Custom PPO + GAE on Isaac-Cartpole")
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--iterations", type=int, default=500)
 parser.add_argument("--viser_port", type=int, default=8080, help="Viser 網頁的 port（只綁 127.0.0.1）")
+add_gpu_args(parser)
 add_launcher_args(parser)
 # 預設開 Viser、畫面只顯示 16 個環境（--viz none 關閉；--max_visible_envs 調整數量）
 parser.set_defaults(visualizer=["viser"], max_visible_envs=16)
 # 不認得的 key=value 參數（例如 physics=isaacsim_physx）會當成 Hydra override 傳給環境設定
 args_cli, hydra_overrides = parser.parse_known_args()
-apply_auto_device(args_cli)  # 自動選最空的 GPU；有給 --device 就用指定的
+# 用 nvidia-smi 看各卡型號與使用量，挑最閒的；程式只看得到選中的卡（CUDA_VISIBLE_DEVICES），device=cuda:0
+apply_gpu_selection(args_cli)
+pin_renderer_to_device(args_cli)  # Isaac Sim 的 RTX 渲染器也用同一張卡
 
 """Rest everything follows."""
 
@@ -180,8 +184,32 @@ def train(env):
         print(f"[Iter {iteration}] mean_reward={mean_reward:.3f} policy_loss={policy_loss.item():.4f} value_loss={value_loss.item():.4f}")
 
 
+def patch_viser_to_numpy():
+    """Workaround for an Isaac Lab 3.0.0 bug: its NewtonViewerViser calls ``self._to_numpy`` when drawing
+    ground planes, but Newton 1.6.1's ViewerViser has no such method
+    ("Error stepping visualizer 'ViserVisualizer': ... no attribute '_to_numpy'", then Viser stops).
+    Only adds the method if it is missing, so a fixed upstream version is left untouched."""
+    from isaaclab_visualizers.viser.viser_visualizer import NewtonViewerViser
+
+    if hasattr(NewtonViewerViser, "_to_numpy"):
+        return
+
+    def _to_numpy(arr):
+        if arr is None:
+            return None
+        if hasattr(arr, "numpy") and not isinstance(arr, torch.Tensor):  # warp array
+            return arr.numpy()
+        if isinstance(arr, torch.Tensor):
+            return arr.detach().cpu().numpy()
+        return np.asarray(arr)
+
+    NewtonViewerViser._to_numpy = staticmethod(_to_numpy)
+
+
 # launch_simulation 會依設定決定要不要啟動 Isaac Sim（Newton 物理不需要），結束時自動關閉
 with launch_simulation(env_cfg, args_cli):
+    if "viser" in (args_cli.visualizer or []):
+        patch_viser_to_numpy()
     env = instantiate(env_cfg)
     train(env)
     env.close()
