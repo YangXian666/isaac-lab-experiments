@@ -6,6 +6,7 @@
     python train_ppo_cartpole.py physics=isaacsim_physx  # 物理引擎改用 Isaac Sim PhysX（預設是 Newton MJWarp）
     python train_ppo_cartpole.py --viz none              # 不開視覺化，純訓練（最快）
     python train_ppo_cartpole.py --gpus 2                # 指定 GPU（nvidia-smi 的編號）；預設自動挑最閒的
+    python train_ppo_cartpole.py --preview               # 定期預覽：平常不更新畫面，每 5 個 iteration 以真實速度播一個 episode
 
 從自己電腦看畫面：ssh -L 8080:localhost:8080 <user>@<server>，再開 http://localhost:8080
 """
@@ -20,6 +21,11 @@ parser = argparse.ArgumentParser(description="Custom PPO + GAE on Isaac-Cartpole
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--iterations", type=int, default=500)
 parser.add_argument("--viser_port", type=int, default=8080, help="Viser 網頁的 port（只綁 127.0.0.1）")
+parser.add_argument("--preview", action="store_true",
+                    help="定期預覽模式：訓練時不更新畫面，每 --preview_interval 個 iteration 用目前策略"
+                         "（確定性動作）以真實速度播放一段；只在有人開著網頁時才播")
+parser.add_argument("--preview_interval", type=int, default=5, help="每幾個 iteration 預覽一次")
+parser.add_argument("--preview_steps", type=int, default=300, help="每次預覽的步數（300 步 = 5 秒 = 一個完整 episode）")
 add_gpu_args(parser)
 add_launcher_args(parser)
 # 預設開 Viser、畫面只顯示 16 個環境（--viz none 關閉；--max_visible_envs 調整數量）
@@ -32,12 +38,16 @@ pin_renderer_to_device(args_cli)  # Isaac Sim 的 RTX 渲染器也用同一張�
 
 """Rest everything follows."""
 
+import contextlib
+import time
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
 
 from isaaclab.cloner.clone_plan import grid_transforms
+from isaaclab.sim import SimulationContext
 from isaaclab.utils import instantiate
 from isaaclab_tasks.utils import parse_env_cfg
 from isaaclab_visualizers.viser import ViserVisualizerCfg
@@ -97,6 +107,87 @@ class ActorCritic(nn.Module):
         return action, logprob, entropy, value
 
 
+class ViserPreview:
+    """--preview：訓練時暫停 Viser 畫面更新，每隔幾個 iteration 用目前策略以真實速度播放一段。
+
+    - 只有在有人開著 Viser 網頁時才播放（沒人看就不花時間）。
+    - 預覽用確定性動作（actor_mean），呈現策略目前真正的表現；預覽的步數不拿來訓練，不影響 PPO 正確性。
+    - 網頁側邊欄會顯示狀態，並多一個「Preview Now」按鈕（本輪 iteration 結束後立刻預覽）。
+    - 用的是 Viser 內部的 ``_paused_rendering``；此模式下網頁的「Pause Rendering」按鈕會被程式覆蓋，不建議使用。
+    """
+
+    def __init__(self, env, interval, steps):
+        self.env, self.interval, self.steps = env, max(1, interval), steps
+        self.step_dt = float(getattr(env, "step_dt", env.cfg.sim.dt * env.cfg.decimation))
+        self.vizs = [v for v in SimulationContext.instance().visualizers if hasattr(v, "_paused_rendering")]
+        self.requested = False
+        self.status = None
+        for v in self.vizs:
+            server = getattr(getattr(v, "_viewer", None), "_server", None)
+            if server is None:
+                continue
+            with contextlib.suppress(Exception):
+                self.status = server.gui.add_markdown("**Preview mode**: waiting for the first preview")
+                btn = server.gui.add_button("Preview Now")
+
+                @btn.on_click
+                def _(_):
+                    self.requested = True
+        if not self.vizs:
+            print("[preview] no Viser visualizer found (did you pass --viz none?); preview disabled", flush=True)
+        self._set_rendering(False)
+
+    def _set_rendering(self, on):
+        for v in self.vizs:
+            v._paused_rendering = not on
+
+    def _has_clients(self):
+        for v in self.vizs:
+            server = getattr(getattr(v, "_viewer", None), "_server", None)
+            with contextlib.suppress(Exception):
+                if server is not None and len(server.get_clients()) > 0:
+                    return True
+        return False
+
+    def _set_status(self, text):
+        if self.status is not None:
+            with contextlib.suppress(Exception):
+                self.status.content = text
+
+    def after_iteration(self, iteration, policy, obs, mean_reward):
+        """Call once per iteration; returns the (possibly advanced) policy observation."""
+        if not self.vizs:
+            return obs
+        due = (iteration % self.interval == 0) or self.requested
+        if not (due and self._has_clients()):
+            nxt = iteration + self.interval - iteration % self.interval
+            self._set_status(f"**Training** iteration {iteration}, mean_reward {mean_reward:.4f}  \n"
+                             f"next preview at iteration {nxt}")
+            return obs
+        self.requested = False
+        self._set_status(f"**Preview** policy @ iteration {iteration} (deterministic, real-time)")
+        print(f"[preview] playing {self.steps} steps ({self.steps * self.step_dt:.1f} s) of the iteration-{iteration} policy",
+              flush=True)
+        # 每一步都畫（流暢），最快以真實速度播放；機器跟不上時會變成略慢的慢動作，而不是跳格。
+        # （試過「跟不上就跳幀」維持真實速度：1024 envs 時物理一步就要 ~15 ms，結果只剩 5~6 fps，反而更卡。）
+        t_start = time.perf_counter()
+        self._set_rendering(True)
+        try:
+            for i in range(self.steps):
+                with torch.no_grad():
+                    obs = self.env.step(policy(obs))[0]["policy"]
+                if not self._has_clients():  # 網頁關掉就提早結束
+                    break
+                time.sleep(max(0.0, t_start + (i + 1) * self.step_dt - time.perf_counter()))
+        finally:
+            self._set_rendering(False)
+        elapsed = time.perf_counter() - t_start
+        played = (i + 1) * self.step_dt
+        print(f"[preview] done: {played:.1f} s of sim in {elapsed:.1f} s ({played / elapsed:.2f}x speed, "
+              f"{(i + 1) / elapsed:.0f} fps)", flush=True)
+        return obs
+
+
 def train(env):
     obs_dim = env.observation_manager.group_obs_dim["policy"][-1]
     act_dim = env.action_manager.total_action_dim
@@ -106,6 +197,10 @@ def train(env):
 
     model = ActorCritic(obs_dim, act_dim).to(device)
     optimizer = optim.Adam(model.parameters(), lr=lr)
+
+    preview = None
+    if args_cli.preview:
+        preview = ViserPreview(env, args_cli.preview_interval, args_cli.preview_steps)
 
     obs_dict, _ = env.reset()
     obs = obs_dict["policy"]
@@ -182,6 +277,9 @@ def train(env):
 
         mean_reward = b_rewards.mean().item()
         print(f"[Iter {iteration}] mean_reward={mean_reward:.3f} policy_loss={policy_loss.item():.4f} value_loss={value_loss.item():.4f}")
+
+        if preview is not None:
+            obs = preview.after_iteration(iteration, model.actor_mean, obs, mean_reward)
 
 
 def patch_viser_to_numpy():
